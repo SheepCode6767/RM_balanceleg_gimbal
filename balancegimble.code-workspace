@@ -1,0 +1,26 @@
+{
+    "folders": [
+        {
+            "path": "."
+        }
+    ],
+    "settings": {
+        "stm32-for-vscode.openOCDPath": false,
+        "files.associations": {
+            "memory.h": "c",
+            "controller.h": "c",
+            "dmmotor.h": "c",
+            "bmi088.h": "c",
+            "tool.h": "c",
+            "ahrs_middleware.h": "c",
+            "power_calc.h": "c",
+            "ins_task.h": "c",
+            "scout.h": "c",
+            "dmbim088.h": "c",
+            "ch040.h": "c",
+            "bsp_usart.h": "c",
+            "main.h": "c"
+        }
+    },
+    "extensions": {}
+}

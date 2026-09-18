@@ -1,0 +1,24 @@
+
+
+GraphedExpression="(shoot_cmd_send).load_mode", DisplayFormat=DISPLAY_FORMAT_DEC, Color=#e56a6f
+OpenDocument="startup_stm32f407ighx.s", FilePath="d:/Combat/combat-balanceleg-gimbal-main/Startup/startup_stm32f407ighx.s", Line=52
+OpenDocument="robot_def.h", FilePath="d:/Combat/combat-balanceleg-gimbal-main/application/robot_def.h", Line=0
+OpenDocument="bsp_dwt.c", FilePath="d:/Combat/combat-balanceleg-gimbal-main/bsp/dwt/bsp_dwt.c", Line=106
+OpenDocument="robot_cmd.c", FilePath="d:/Combat/combat-balanceleg-gimbal-main/application/cmd/robot_cmd.c", Line=704
+OpenDocument="gimbal.c", FilePath="d:/Combat/combat-balanceleg-gimbal-main/application/gimbal/gimbal.c", Line=481
+OpenDocument="main.c", FilePath="d:/Combat/combat-balanceleg-gimbal-main/Src/main.c", Line=72
+OpenToolbar="Debug", Floating=0, x=0, y=0
+OpenWindow="Source Files", DockArea=LEFT, x=0, y=0, w=853, h=355, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
+OpenWindow="Watched Data 1", DockArea=LEFT, x=0, y=1, w=853, h=220, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
+OpenWindow="Data Sampling", DockArea=BOTTOM, x=1, y=0, w=883, h=348, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, VisibleTab=0, UniformSampleSpacing=0
+OpenWindow="Console", DockArea=BOTTOM, x=0, y=0, w=1036, h=348, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
+SmartViewPlugin="", Page="", Toolbar="Hidden", Window="SmartView 1"
+TableHeader="Source Files", SortCol="File", SortOrder="ASCENDING", VisibleCols=["File";"Status";"Size";"#Insts";"Path"], ColWidths=[239;100;100;100;840]
+TableHeader="Data Sampling Table", SortCol="None", SortOrder="ASCENDING", VisibleCols=["Index";"Time";" (shoot_cmd_send).load_mode"], ColWidths=[100;100;100]
+TableHeader="Data Sampling Setup", SortCol="Average", SortOrder="DESCENDING", VisibleCols=["Expression";"Type";"Value";"Min";"Max";"Average";"# Changes";"Min. Change";"Max. Change"], ColWidths=[131;158;100;100;100;100;100;107;107]
+TableHeader="Power Sampling", SortCol="None", SortOrder="ASCENDING", VisibleCols=["Index";"Time";"Ch 0"], ColWidths=[100;100;100]
+TableHeader="Watched Data 1", SortCol="Expression", SortOrder="ASCENDING", VisibleCols=["Expression";"Value";"Location";"Refresh";"Access"], ColWidths=[333;124;104;292;100]
+TableHeader="RegisterSelectionDialog", SortCol="None", SortOrder="ASCENDING", VisibleCols=[], ColWidths=[]
+TableHeader="TargetExceptionDialog", SortCol="Name", SortOrder="ASCENDING", VisibleCols=["Name";"Value";"Address";"Description"], ColWidths=[200;100;100;372]
+WatchedExpression="yaw_motor", RefreshRate=5, Window=Watched Data 1
+WatchedExpression="chassis_cmd_send", RefreshRate=5, Window=Watched Data 1
