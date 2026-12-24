@@ -10,6 +10,8 @@
 // @todo: 后续为每个CAN总线单独添加一个can_instance指针数组,提高回调查找的性能
 static CANInstance *can_instance[CAN_MX_REGISTER_CNT] = {NULL};
 static uint8_t idx; // 全局CAN实例索引,每次有新的模块注册会自增
+static uint8_t can1_filter_idx, can2_filter_idx = 14;
+volatile uint8_t can_tx_suspend;
 
 /* ----------------two static function called by CANRegister()-------------------- */
 
@@ -28,14 +30,16 @@ static uint8_t idx; // 全局CAN实例索引,每次有新的模块注册会自�
  */
 static void CANAddFilter(CANInstance *_instance)
 {
-    CAN_FilterTypeDef can_filter_conf;
-    static uint8_t can1_filter_idx = 0, can2_filter_idx = 14; // 0-13给can1用,14-27给can2用
+    CAN_FilterTypeDef can_filter_conf = {0};
 
     can_filter_conf.FilterMode = CAN_FILTERMODE_IDLIST;                                                       // 使用id list模式,即只有将rxid添加到过滤器中才会接收到,其他报文会被过滤
     can_filter_conf.FilterScale = CAN_FILTERSCALE_16BIT;                                                      // 使用16位id模式,即只有低16位有效
     can_filter_conf.FilterFIFOAssignment = (_instance->tx_id & 1) ? CAN_RX_FIFO0 : CAN_RX_FIFO1;              // 奇数id的模块会被分配到FIFO0,偶数id的模块会被分配到FIFO1
     can_filter_conf.SlaveStartFilterBank = 14;                                                                // 从第14个过滤器开始配置从机过滤器(在STM32的BxCAN控制器中CAN2是CAN1的从机)
+    can_filter_conf.FilterIdHigh = 0;
     can_filter_conf.FilterIdLow = _instance->rx_id << 5;                                                      // 过滤器寄存器的低16位,因为使用STDID,所以只有低11位有效,高5位要填0
+    can_filter_conf.FilterMaskIdHigh = 0;
+    can_filter_conf.FilterMaskIdLow = 0;
     can_filter_conf.FilterBank = _instance->can_handle == &hcan1 ? (can1_filter_idx++) : (can2_filter_idx++); // 根据can_handle判断是CAN1还是CAN2,然后自增
     can_filter_conf.FilterActivation = CAN_FILTER_ENABLE;                                                     // 启用过滤器
 
@@ -105,6 +109,10 @@ CANInstance *CANRegister(CAN_Init_Config_s *config)
 /* 如果让CANinstance保存txbuff,会增加一次复制的开销 */
 uint8_t CANTransmit(CANInstance *_instance, float timeout)
 {
+    if (can_tx_suspend) {
+        return 0;
+    }
+
     static uint32_t busy_count;
     static volatile float wait_time __attribute__((unused)); // for cancel warning
     float dwt_start = DWT_GetTimeline_ms();
@@ -128,6 +136,29 @@ uint8_t CANTransmit(CANInstance *_instance, float timeout)
         return 0;
     }
     return 1; // 发送成功
+}
+
+void CANAbortAllTx(void)
+{
+    uint32_t mailboxes = CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2;
+    HAL_CAN_AbortTxRequest(&hcan1, mailboxes);
+    HAL_CAN_AbortTxRequest(&hcan2, mailboxes);
+}
+
+void CANResetAll(void)
+{
+    can_tx_suspend = 1;
+    HAL_CAN_DeInit(&hcan1);
+    HAL_CAN_DeInit(&hcan2);
+    MX_CAN1_Init();
+    MX_CAN2_Init();
+
+    can1_filter_idx = 0;
+    can2_filter_idx = 14;
+    for (size_t i = 0; i < idx; ++i) {
+        CANAddFilter(can_instance[i]);
+    }
+    CANServiceInit();
 }
 
 void CANSetDLC(CANInstance *_instance, uint8_t length)

@@ -123,6 +123,7 @@ static void DecodeDJIMotor(CANInstance *_instance)
 
     DaemonReload(motor->daemon);
     motor->dt = DWT_GetDeltaT(&motor->feed_cnt);
+    measure->rx_count++;
 
     // 解析数据并对电流和速度进行滤波,电机的反馈报文具体格式见电机说明手册
     measure->last_ecd           = measure->ecd;
@@ -308,7 +309,7 @@ void DJIMotorControl()
 
         // 若该电机处于停止状态,直接将buff置零
         if (motor->stop_flag == MOTOR_STOP)
-            memset(sender_assignment[group].tx_buff + 2 * num, 0, 16u);
+            memset(sender_assignment[group].tx_buff + 2 * num, 0, 2u);
     }
 
     // 遍历flag,检查是否要发送这一帧报文

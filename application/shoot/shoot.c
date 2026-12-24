@@ -31,6 +31,13 @@ static Shoot_Upload_Data_s shoot_feedback_data; // 发送给cmd的发射控制�
 #define FRICTION_SPEED_REF                  (FRICTION_SPEED_REF_28MPS * TARGET_BULLET_SPEED_MPS / 28.0f)
 #define BULLET_DROP_DERIV_THRESHOLD         (-180.0f)
 #define BULLET_RECOVER_DERIV_THRESHOLD      35.0f
+#define TEST_LOADER_SPEED_DEFAULT           1800.0f
+
+volatile uint8_t test              = 0; // 0:正常模式, 1:仅拨弹盘测试模式
+volatile float test_loader_speed   = TEST_LOADER_SPEED_DEFAULT;
+volatile uint8_t test_loader_bus   = 0; // 0:自动, 1:CAN2, 2:CAN1
+volatile test_status_t test_status;
+volatile float test_debug[TEST_DBG_COUNT];
 
 // dwt定时,计算冷却用
 static float hibernate_time = 0, dead_time = 0;
@@ -349,6 +356,162 @@ static void PushShootFeedback(void)
 void ShootTask()
 {
     static float shoot_speed;
+    static uint32_t last_can2_rx;
+    static uint32_t last_can1_rx;
+    static uint32_t can2_silent_ms = UINT32_MAX;
+    static uint32_t can1_silent_ms = UINT32_MAX;
+    static uint8_t test_started;
+    static uint32_t test_cycle_ms;
+
+    // Ozone 调试模式: 摩擦轮保持停机,直接给拨弹盘下发测试转速,不经过裁判/热量/摩擦轮联锁
+    if (test) {
+        DJIMotorInstance *active_motor = NULL;
+        uint8_t active_bus             = 0;
+        uint32_t esr2                  = hcan2.Instance->ESR;
+        uint32_t esr1                  = hcan1.Instance->ESR;
+        uint8_t can2_rx_level          = (uint8_t)((GPIOB->IDR >> 5u) & 0x1u);
+        uint8_t can1_rx_level          = (uint8_t)((GPIOD->IDR >> 0u) & 0x1u);
+        uint8_t can2_lec               = (uint8_t)((esr2 >> 4) & 0x7u);
+        uint8_t can1_lec               = (uint8_t)((esr1 >> 4) & 0x7u);
+        uint8_t can2_bus_off           = (uint8_t)((esr2 >> 2) & 0x1u);
+        uint8_t can1_bus_off           = (uint8_t)((esr1 >> 2) & 0x1u);
+        uint8_t diag;
+
+        if (!test_started) {
+            test_started      = 1;
+            test_cycle_ms     = 0;
+            last_can2_rx      = loader->measure.rx_count;
+            last_can1_rx      = friction_l->measure.rx_count;
+            can2_silent_ms    = UINT32_MAX;
+            can1_silent_ms    = UINT32_MAX;
+            can_tx_suspend    = 1;
+            CANResetAll();
+        }
+        test_cycle_ms++;
+        if (loader->measure.rx_count != last_can2_rx) {
+            last_can2_rx   = loader->measure.rx_count;
+            can2_silent_ms = 0;
+        } else if (can2_silent_ms < UINT32_MAX) {
+            can2_silent_ms++;
+        }
+        if (friction_l->measure.rx_count != last_can1_rx) {
+            last_can1_rx   = friction_l->measure.rx_count;
+            can1_silent_ms = 0;
+        } else if (can1_silent_ms < UINT32_MAX) {
+            can1_silent_ms++;
+        }
+
+        // 自动选择总线: 收到 ID3 反馈才认为该总线有拨盘; CAN2 优先
+        if (test_loader_bus == 1) {
+            active_bus = 1;
+        } else if (test_loader_bus == 2) {
+            active_bus = 2;
+        } else if (can2_silent_ms < 50) {
+            active_bus = 1;
+        } else if (can1_silent_ms < 50) {
+            active_bus = 2;
+        }
+
+        if (active_bus == 0) {
+            // 先静默监听300ms,再允许发送30ms零指令探测,随后再次静默监听
+            uint32_t phase  = test_cycle_ms % 630u;
+            uint8_t tx_slot = (phase >= 300u && phase < 330u);
+            if (tx_slot) {
+                can_tx_suspend = 0;
+            } else {
+                if (can_tx_suspend == 0) {
+                    CANAbortAllTx();
+                }
+                can_tx_suspend = 1;
+            }
+        } else {
+            can_tx_suspend = 0;
+        }
+
+        DJIMotorStop(friction_r);
+        if (active_bus == 1) {
+            active_motor                                     = loader;
+            friction_l->motor_settings.motor_reverse_flag   = MOTOR_DIRECTION_REVERSE;
+            DJIMotorStop(friction_l);
+            DJIMotorEnable(loader);
+            DJIMotorSetRef(loader, test_loader_speed);
+        } else if (active_bus == 2) {
+            active_motor                                   = friction_l;
+            friction_l->motor_settings.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
+            DJIMotorStop(loader);
+            DJIMotorEnable(friction_l);
+            DJIMotorSetRef(friction_l, test_loader_speed);
+        } else {
+            // 两条总线都没有 ID3 反馈时全部停机,避免长期输出大电流
+            DJIMotorStop(friction_l);
+            DJIMotorStop(loader);
+        }
+
+        if (active_bus == 1) {
+            diag = TEST_DIAG_OK_CAN2;
+        } else if (active_bus == 2) {
+            diag = TEST_DIAG_OK_CAN1;
+        } else if (can2_rx_level == 0) {
+            diag = TEST_DIAG_CAN2_RX_STUCK_LOW;
+        } else if (can2_bus_off || can2_lec == 5) {
+            diag = TEST_DIAG_CAN2_BIT_FAULT;
+        } else if (can2_lec == 3) {
+            diag = TEST_DIAG_CAN2_NO_ACK;
+        } else if (can1_bus_off || can1_lec == 5) {
+            diag = TEST_DIAG_CAN1_BIT_FAULT;
+        } else if (can1_lec == 3) {
+            diag = TEST_DIAG_CAN1_NO_ACK;
+        } else {
+            diag = TEST_DIAG_NO_C610_FEEDBACK;
+        }
+
+        test_status.diag          = diag;
+        test_status.active_bus    = active_bus;
+        test_status.can2_rx_level = can2_rx_level;
+        test_status.can1_rx_level = can1_rx_level;
+        test_status.can2_tec      = (uint16_t)((esr2 >> 16) & 0xFFu);
+        test_status.can1_tec      = (uint16_t)((esr1 >> 16) & 0xFFu);
+        test_status.can2_rec      = (uint8_t)((esr2 >> 24) & 0xFFu);
+        test_status.can1_rec      = (uint8_t)((esr1 >> 24) & 0xFFu);
+        test_status.can2_lec      = can2_lec;
+        test_status.can1_lec      = can1_lec;
+        test_status.can2_bus_off  = can2_bus_off;
+        test_status.can1_bus_off  = can1_bus_off;
+
+        test_debug[TEST_DBG_RUN_COUNT]++;
+        test_debug[TEST_DBG_DIAG]           = (float)diag;
+        test_debug[TEST_DBG_ACTIVE_BUS]     = (float)active_bus;
+        test_debug[TEST_DBG_TARGET_SPEED]   = test_loader_speed;
+        test_debug[TEST_DBG_CAN2_RX_COUNT]  = (float)loader->measure.rx_count;
+        test_debug[TEST_DBG_CAN1_RX_COUNT]  = (float)friction_l->measure.rx_count;
+        if (active_motor != NULL) {
+            test_debug[TEST_DBG_FEEDBACK_SPEED] = active_motor->measure.speed_aps;
+            test_debug[TEST_DBG_CURRENT]        = active_motor->measure.real_current;
+            test_debug[TEST_DBG_PID_OUTPUT]     = active_motor->motor_controller.speed_PID.Output;
+        } else {
+            test_debug[TEST_DBG_FEEDBACK_SPEED] = 0.0f;
+            test_debug[TEST_DBG_CURRENT]        = 0.0f;
+            test_debug[TEST_DBG_PID_OUTPUT]     = 0.0f;
+        }
+        ClearOneBulletState();
+        ResetSingleBulletEmptyLatch();
+        ClearSingleBulletRefireDelay();
+        PushShootFeedback();
+        return;
+    }
+
+    if (test_started) {
+        // 退出测试模式时恢复 CAN1 左摩擦轮原有方向配置
+        can_tx_suspend                                 = 0;
+        friction_l->motor_settings.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
+        last_can2_rx                                 = 0;
+        last_can1_rx                                 = 0;
+        can2_silent_ms                               = UINT32_MAX;
+        can1_silent_ms                               = UINT32_MAX;
+        test_cycle_ms                                = 0;
+        test_started                                 = 0;
+    }
+
     // 从cmd获取控制数据
     SubGetMessage(shoot_sub, &shoot_cmd_recv);
 

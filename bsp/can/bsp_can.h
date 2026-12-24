@@ -54,6 +54,11 @@ CANInstance *CANRegister(CAN_Init_Config_s *config);
  */
 void CANSetDLC(CANInstance *_instance, uint8_t length);
 
+/* 测试用: 暂停全部CAN发送,只保留硬件接收和ACK */
+extern volatile uint8_t can_tx_suspend;
+void CANAbortAllTx(void);
+void CANResetAll(void);
+
 /**
  * @brief transmit mesg through CAN device,通过can实例发送消息
  *        发送前需要向CAN实例的tx_buff写入发送数据

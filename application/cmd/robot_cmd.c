@@ -1,6 +1,7 @@
 // app
 #include "robot_def.h"
 #include "robot_cmd.h"
+#include "shoot.h"
 #include "chassis_can_link.h"
 // #include "omni_UI.h"
 // module
@@ -124,6 +125,10 @@ void RobotCMDInit()
  */
 static void DeterminRobotID()
 {
+    if (referee_data == NULL) {
+        return;
+    }
+
     // id小于7是红色,大于7是蓝色,0为红色，1为蓝色   #define Robot_Red 0    #define Robot_Blue 1
     referee_data->referee_id.Robot_Color       = referee_data->GameRobotState.robot_id > 7 ? Robot_Blue : Robot_Red;
     referee_data->referee_id.Cilent_ID         = 0x0100 + referee_data->GameRobotState.robot_id; // 计算客户端ID
@@ -664,6 +669,22 @@ static void ChassisCanTransmit400Hz(void)
 
 void RobotCMDTask()
 {
+    // Ozone 拨弹盘调试模式: 只允许拨弹盘动作,其余执行机构全部保持停机
+    if (test) {
+        chassis_cmd_send.vx           = 0.0f;
+        chassis_cmd_send.vy           = 0.0f;
+        chassis_cmd_send.wz           = 0.0f;
+        chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+        gimbal_cmd_send.gimbal_mode   = GIMBAL_ZERO_FORCE;
+        shoot_cmd_send.shoot_mode     = SHOOT_OFF;
+        shoot_cmd_send.load_mode      = LOAD_STOP;
+        shoot_cmd_send.friction_mode  = FRICTION_OFF;
+        ChassisCanTransmit400Hz();
+        PubPushMessage(shoot_cmd_pub, (void *)&shoot_cmd_send);
+        PubPushMessage(gimbal_cmd_pub, (void *)&gimbal_cmd_send);
+        return;
+    }
+
     if (RemoteControlIsOnline() && rc_dbus_data != NULL) {
         rc_data = rc_dbus_data;
     } else if (VTMRemoteControlIsOnline() && rc_vision_data != NULL) {
