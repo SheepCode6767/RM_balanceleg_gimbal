@@ -177,10 +177,11 @@ static float GimbalCalcYawVisionTorque(const Gimbal_Ctrl_Cmd_s *cmd, float yaw, 
     const float angle_error = remainderf(cmd->yaw - yaw, 2.0f * PI); // rad，取最短转向
     const float rate_error  = cmd->yaw_gyro_feedforward - yaw_rate;  // rad/s
 
-    // 沿用原反馈增益与惯量的比值 (126000 / 172.255、17500 / 172.255)。
-    // 辨识后 Kp、Kd 随惯量同比缩放，保持理想惯性模型下的闭环极点。
-    const float kp     = inertia * 731.47f;  // N·m/rad
-    const float kd     = inertia * 101.59f;  // N·m·s/rad
+    // 按二阶误差模型配置增益，每帧用同一个实测惯量计算前馈和反馈。
+    const float wn     = 40.0f;                       // 自然频率，rad/s
+    const float zeta   = 0.707f;                      // 阻尼比
+    const float kp     = inertia * wn * wn;           // 1600 J，N·m/rad
+    const float kd     = 2.0f * zeta * wn * inertia;  // 56.56 J，N·m·s/rad
     const float torque = inertia * cmd->yaw_acc_feedforward + kp * angle_error + kd * rate_error;
     if (inertia <= 0.0f || !isfinite(torque))
         return 0.0f;
