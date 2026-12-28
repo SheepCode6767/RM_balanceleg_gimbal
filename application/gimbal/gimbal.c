@@ -21,11 +21,17 @@ float forcurrentff                   = 0.95f;
 float pitchtorff                     = 1.2f;
 float pitchgyroff                    = 1.2f;
 float forspeedff                     = 3.20f;
-DJIMotorInstance *yaw_motor;
+DMMotorInstance *yaw_motor;
 #define YAW_FRICTION_POS_CURRENT 430.0f
 #define YAW_FRICTION_NEG_CURRENT 650.0f
 #define SPEED_DEADBAND           0.3f
 #define GIMBAL_LOG_DIV           20u
+
+// GM6020 控制输出约为 ±16000 电流单位, DM4310 使用力矩单位(N·m).
+// 先按全量程映射到安全的 3 N·m, 保持原有 Yaw 模糊 PID/LQI 控制结构不变.
+#define YAW_DM_TORQUE_LIMIT           3.0f
+#define YAW_LEGACY_CURRENT_FULL_SCALE 16000.0f
+#define YAW_LEGACY_TO_DM_TORQUE       (YAW_DM_TORQUE_LIMIT / YAW_LEGACY_CURRENT_FULL_SCALE)
 
 #define FUZZY_LEVEL_LIMIT        3.0f
 #define YAW_ANGLE_KP_BASE        12.27f
@@ -153,6 +159,22 @@ static float wrap_to_pi(float angle)
     while (angle < -PI)
         angle += 2.0f * PI;
     return angle;
+}
+
+static float GimbalYawLegacyCurrentToDMTorque(float legacy_current)
+{
+    float torque = legacy_current * YAW_LEGACY_TO_DM_TORQUE;
+    return clampf_local(torque, -YAW_DM_TORQUE_LIMIT, YAW_DM_TORQUE_LIMIT);
+}
+
+static float GimbalYawDMPositionToDegree(const DMMotorInstance *motor)
+{
+    float yaw_pos_deg = motor->measure.pos * RAD_2_DEGREE;
+    while (yaw_pos_deg >= 360.0f)
+        yaw_pos_deg -= 360.0f;
+    while (yaw_pos_deg < 0.0f)
+        yaw_pos_deg += 360.0f;
+    return yaw_pos_deg;
 }
 
 static void GimbalUpdateYawAngleFuzzyPID(float yaw_ref, float yaw_measure, float yaw_rate)
@@ -337,7 +359,8 @@ void GimbalInit()
     Motor_Init_Config_s yaw_config = {
         .can_init_config = {
             .can_handle = &hcan2,
-            .tx_id      = 4,
+            .tx_id      = 0x1,
+            .rx_id      = 0x11,
         },
         .controller_param_init_config = {
             .angle_PID = {
@@ -349,16 +372,16 @@ void GimbalInit()
                 .MaxOut        = 10,
             },
             .speed_PID = {
-                .Kp                = 4011.7933, // 18000, // 10500,//1000,//10000,// 11000
-                .Ki                = 4338.8297, // 0
-                .Kd                = 0.1f,      // 10, // 30
+                .Kp                = 4011.7933f * YAW_LEGACY_TO_DM_TORQUE,
+                .Ki                = 4338.8297f * YAW_LEGACY_TO_DM_TORQUE,
+                .Kd                = 0.1f * YAW_LEGACY_TO_DM_TORQUE,
                 .CoefA             = 0.0f,
                 .CoefB             = 0.0f,
                 .Derivative_LPF_RC = 0.1f,
                 .Output_LPF_RC     = 0.001f,
                 .Improve           = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement | PID_OutputFilter,
-                .IntegralLimit     = 10000,
-                .MaxOut            = 13000, // 20000, // 20000
+                .IntegralLimit     = 10000.0f * YAW_LEGACY_TO_DM_TORQUE,
+                .MaxOut            = 13000.0f * YAW_LEGACY_TO_DM_TORQUE,
             },
             .other_angle_feedback_ptr = &gimbal_IMU_data->Yaw, // yaw反馈角度值
             // 还需要增加角速度额外反馈指针,注意方向,ins_task.md中有c板的bodyframe坐标系说明
@@ -374,10 +397,20 @@ void GimbalInit()
             .close_loop_type       = ANGLE_LOOP | SPEED_LOOP,
             .motor_reverse_flag    = MOTOR_DIRECTION_NORMAL,
         },
-        .motor_type = GM6020};
+        .motor_set = {
+            .PosMXSet = 6.283f,
+            .VelMXSet = 30.0f,
+            .KpMXSet  = 500.0f,
+            .KdMXSet  = 5.0f,
+            .TorMXSet = 10.0f,
+            .flag     = 1,
+        },
+        .motor_contro_type = TORQUE_LOOP_CONTRO,
+        .motor_type        = DM_4310,
+    };
 
     // 电机对total_angle闭环,上电时为零,会保持静止,收到遥控器数据再动
-    yaw_motor = DJIMotorInit(&yaw_config);
+    yaw_motor = DMMotorInit(&yaw_config);
 
     gimbal_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     gimbal_sub = SubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
@@ -438,7 +471,8 @@ void GimbalTask()
             DMMotorSetTorque(pitch_motor, 0.0f);
             for_pitchgryo = 0.0f;
 
-            DJIMotorStop(yaw_motor);
+            DMMotorStop(yaw_motor);
+            DMMotorSetTorque(yaw_motor, 0.0f);
             yaw_speed_feedforward                      = 0.0f;
             yaw_current_feedforward                    = 0.0f;
             yaw_rate_lpf                               = 0.0f;
@@ -461,10 +495,11 @@ void GimbalTask()
             DMMotorSetTorque(pitch_motor, tor);
             // for_pitchgryo = gimbal_cmd_recv.for_pitchgryo;
 
-            DJIMotorEnable(yaw_motor);
-            yaw_motor->motor_controller.speed_PID.MaxOut = 10000.0f;
+            DMMotorEnable1(yaw_motor);
+            yaw_motor->motor_controller.speed_PID.MaxOut = 10000.0f * YAW_LEGACY_TO_DM_TORQUE;
             GimbalUpdateYawAngleFuzzyPID(gimbal_cmd_recv.yaw, gimbal_IMU_data->Yaw, gimbal_IMU_data->Gyro[2]);
-            DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈=
+            DMMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈=
+            DMMotorSetTorque(yaw_motor, 0.0f);
             yaw_current_feedforward = 0.0;
             yaw_speed_feedforward   = 0.0f;
             // forwardtor                                          = -forwardtor;
@@ -476,8 +511,8 @@ void GimbalTask()
             DMMotorEnable1(pitch_motor);
             tor = (0.0306f * gimbal_cmd_recv.for_pitchaccel * pitchtorff + 0.276f * gimbal_cmd_recv.for_pitchgryo * pitchgyroff + 0.773f * arm_sin_f32(gimbal_IMU_data->Roll) + 0.278f);
             DMMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
-            DJIMotorEnable(yaw_motor);
-            DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw);
+            DMMotorEnable1(yaw_motor);
+            DMMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw);
             yaw_motor->motor_controller.speed_PID.MaxOut = 0.0f; // 视觉模式不使用速度环,只用角度环,通过调整角度环的输出限制来实现
             yaw_motor->motor_controller.speed_PID.Iout   = 0.0f; // 进入视觉模式后清除速度环积分,避免积分风up
             yaw_motor->motor_controller.angle_PID.Iout   = 0.0f; // 清除角度环积分,视觉模式下误差可能较大,先不积累积分
@@ -485,6 +520,7 @@ void GimbalTask()
                 GimbalResetYawLQIESO();
             }
             yaw_current_feedforward = GimbalCalcYawLQIESOCurrent(&gimbal_cmd_recv);
+            DMMotorSetTorque(yaw_motor, GimbalYawLegacyCurrentToDMTorque(yaw_current_feedforward));
             yaw_speed_feedforward   = 0.0f;
             break;
 
@@ -493,6 +529,7 @@ void GimbalTask()
     }
     last_gimbal_mode                                    = gimbal_cmd_recv.gimbal_mode;
     pitch_motor->motor_controller.speed_feedforward_ptr = &for_pitchgryo; // 直接将前馈指针指向控制命令中的前馈值,在控制函数中会自动加到pid_ref上
+    // 本工程 DM 驱动不会读取 current_feedforward_ptr, 视觉模式 LQI 输出已通过 DMMotorSetTorque 写入力矩前馈
     yaw_motor->motor_controller.current_feedforward_ptr = &yaw_current_feedforward;
     yaw_motor->motor_controller.speed_feedforward_ptr   = &yaw_speed_feedforward;
     // 在合适的地方添加pitch重力补偿前馈力矩
@@ -503,8 +540,9 @@ void GimbalTask()
     gimbal_feedback_data.gimbal_imu_data              = gimbal_IMU_data;
     gimbal_feedback_data.pitchecd                     = pitch_motor->measure.pos;
     gimbal_feedback_data.pitchtor                     = pitch_motor->measure.tor;
-    gimbal_feedback_data.yaw_motor_single_round_angle = (uint16_t)yaw_motor->measure.angle_single_round; // 推送消息
-    gimbal_feedback_data.yaw_ecd                      = yaw_motor->measure.ecd;
+    float yaw_pos_deg                                 = GimbalYawDMPositionToDegree(yaw_motor);
+    gimbal_feedback_data.yaw_motor_single_round_angle = (uint16_t)yaw_pos_deg; // 推送消息
+    gimbal_feedback_data.yaw_ecd                      = (uint16_t)(yaw_pos_deg * 8192.0f / 360.0f) & 0x1fffu;
     // 推送消息
     memcpy(gimbal_feedback_data.gimbal_imu_data->q, gimbal_IMU_data->q, sizeof(float) * 4);
     PubPushMessage(gimbal_pub, (void *)&gimbal_feedback_data);

@@ -88,6 +88,8 @@ void RobotCMDInit()
     rc_data                      = RemoteControlInit(&huart3); // 修改为对应串口,注意如果是自研板dbus协议串口需选用添加了反相器的那个
     rc_dbus_data                 = rc_data;
     rc_vision_data               = VTMRemoteControlInit(&huart6);
+    chassis_upload_rx_ctx.upload_dst = &chassis_fetch_data;
+#if 0 // Yaw DM4310 使用 CAN2 的 0x11 反馈; ONE_BOARD 下底盘 CAN 链路未启用,避免占用同一 ID
     CAN_Init_Config_s can_config = {
         .can_handle          = &hcan2,
         .tx_id               = 0x22,
@@ -96,9 +98,9 @@ void RobotCMDInit()
         .id                  = &chassis_upload_rx_ctx,
     };
 
-    chassis_upload_rx_ctx.upload_dst = &chassis_fetch_data;
     chassis_can                      = CANRegister(&can_config);
     CANSetDLC(chassis_can, sizeof(Chassis_Ctrl_Cmd_CAN_s));
+#endif
     // referee_data    = RefereeHardwareInit(&huart6); // 裁判系统初始化,会同时初始化UI
     master_instance = MasterRegister(); // 上位机通信初始化
     gimbal_cmd_pub  = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
@@ -149,7 +151,7 @@ static void CalcOffsetAngle()
     angle                               = gimbal_fetch_data.yaw_motor_single_round_angle; // 从云台获取的当前yaw电机单圈角度
     gimbal_yaw_current_angle            = gimbal_fetch_data.gimbal_imu_data->Yaw;         // 从云台获取的当前yaw电机陀螺仪角度
     gimbal_yaw_set_angle                = yaw_control;
-    chassis_cmd_send.gimbal_error_angle = (gimbal_fetch_data.yaw_motor_single_round_angle - 50u) * DEGREE_2_RAD; // 云台误差角
+    chassis_cmd_send.gimbal_error_angle = (gimbal_fetch_data.yaw_motor_single_round_angle - YAW_ALIGN_ANGLE) * DEGREE_2_RAD; // 云台误差角
 
 #if YAW_ECD_GREATER_THAN_4096 // 如果大于180度
     if (angle < 180.0f + YAW_ALIGN_ANGLE && angle >= YAW_ALIGN_ANGLE - 180.0f)
@@ -402,7 +404,7 @@ static void RemoteControlSet()
     }
 
     if (chassis_upload_rx_ctx.upload_dst->standup_flag) {
-        yaw_control = gimbal_fetch_data.gimbal_imu_data->Yaw - gimbal_fetch_data.yaw_motor_single_round_angle * DEGREE_2_RAD + 320.0f * DEGREE_2_RAD;
+        yaw_control = gimbal_fetch_data.gimbal_imu_data->Yaw - gimbal_fetch_data.yaw_motor_single_round_angle * DEGREE_2_RAD + YAW_ALIGN_ANGLE * DEGREE_2_RAD;
     }
     HeatControl();
     YawControlProcess();
@@ -493,7 +495,7 @@ static void GimbalSet()
     switch (rc_data[TEMP].key_count[KEY_PRESS][Key_X] % 2) {
         case 1:
             if (chassis_upload_rx_ctx.upload_dst->standup_flag) {
-                yaw_control = gimbal_fetch_data.gimbal_imu_data->Yaw - gimbal_fetch_data.yaw_motor_single_round_angle * DEGREE_2_RAD + 320.0f * DEGREE_2_RAD;
+                yaw_control = gimbal_fetch_data.gimbal_imu_data->Yaw - gimbal_fetch_data.yaw_motor_single_round_angle * DEGREE_2_RAD + YAW_ALIGN_ANGLE * DEGREE_2_RAD;
             }
             break;
         case 0:
@@ -645,6 +647,9 @@ static void MouseKeySet()
 // Limit chassis CAN transmission to 400 Hz.
 static void ChassisCanTransmit400Hz(void)
 {
+    if (chassis_can == NULL) {
+        return;
+    }
     static uint32_t chassis_can_tx_time;
     static float chassis_can_tx_accum_ms;
     float delta_ms = 1000.0f * DWT_GetDeltaT(&chassis_can_tx_time);
