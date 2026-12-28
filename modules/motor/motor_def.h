@@ -68,6 +68,13 @@ typedef enum {
     MOTOR_ENABLED = 1,
 } Motor_Working_Type_e;
 
+typedef struct
+{
+    float P_max; // rad
+    float V_max; // rad/s
+    float T_max; // N·m
+} Motor_Control_Range_s;
+
 /* 电机控制设置,包括闭环类型,反转标志和反馈来源 */
 typedef struct
 {
@@ -78,6 +85,7 @@ typedef struct
     Feedback_Source_e angle_feedback_source;       // 角度反馈类型
     Feedback_Source_e speed_feedback_source;       // 速度反馈类型
     Feedfoward_Type_e feedforward_flag;            // 前馈标志
+    Motor_Control_Range_s control_range;           // MIT 编解码量程
 
 } Motor_Control_Setting_s;
 
@@ -133,15 +141,6 @@ typedef struct
     PIDInstance follow_speed_PID;
     PIDInstance follow_angle_PID;
 } Motor_Controller_Init_s;
-typedef struct
-{
-    float PosMXSet;
-    float VelMXSet;
-    float KpMXSet;
-    float KdMXSet;
-    float TorMXSet;
-    uint8_t flag;
-} MotorSet;
 /* 用于初始化CAN电机的结构体,各类电机通用 */
 typedef struct
 {
@@ -151,7 +150,6 @@ typedef struct
     CAN_Init_Config_s can_init_config;
     Motor_Control_Type_e motor_contro_type; // 控制类型
     SMC_Init_Config_t smc_init_config;      // SMC控制器初始化参数
-    MotorSet motor_set;
 } Motor_Init_Config_s;
 
 #endif // !MOTOR_DEF_H
