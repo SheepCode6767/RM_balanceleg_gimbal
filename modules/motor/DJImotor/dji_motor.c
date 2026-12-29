@@ -168,8 +168,6 @@ DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
     instance->motor_controller.other_speed_feedback_ptr = config->controller_param_init_config.other_speed_feedback_ptr;
     instance->motor_controller.current_feedforward_ptr  = config->controller_param_init_config.current_feedforward_ptr;
     instance->motor_controller.speed_feedforward_ptr    = config->controller_param_init_config.speed_feedforward_ptr;
-    // SMC
-    // SMC_Init(&instance->smc_controller, &config->smc_init_config);
 
     // 电机分组,因为至多4个电机可以共用一帧CAN控制报文
     MotorSenderGrouping(instance, &config->can_init_config);
@@ -284,17 +282,8 @@ void DJIMotorControl()
         if (motor_setting->feedback_reverse_flag == FEEDBACK_DIRECTION_REVERSE)
             pid_ref *= -1;
         // 获取最终输出
-        motor->smc_controller.ref = pid_ref;
-        // if(motor_setting->speed_feedback_source == OTHER_FEED&&motor_setting->angle_feedback_source==OTHER_FEED)
-        // {
-        // SMC_Tick(&motor->smc_controller, *motor_controller->other_angle_feedback_ptr, *motor_controller->speed_feedforward_ptr);
-
-        // }
-        // else{SMC_Tick(&motor->smc_controller, measure->total_angle, measure->speed_aps);}
-
-        set           = (int16_t)pid_ref;
+        set = (int16_t)pid_ref;
         motor->output = pid_ref; // 保存输出值,供外部调用,单位为电流
-                                 // set= (int16_t)motor->smc_controller.u;
 
 #ifdef SAMPLING
         set = (int16_t)motor_controller->pid_ref;

@@ -15,7 +15,6 @@
 #include "controller.h"
 #include "stdint.h"
 #include "bsp_can.h"
-#include "SMC.h"
 #define LIMIT_MIN_MAX(x, min, max) (x) = (((x) <= (min)) ? (min) : (((x) >= (max)) ? (max) : (x)))
 
 /**
@@ -118,8 +117,7 @@ typedef enum {
     LK_MS5005,
     DR_PDA04,
     DR_B0X,
-    DM_4310,
-    DM_8009,
+    DM_MOTOR,
 } Motor_Type_e;
 
 /**
@@ -149,7 +147,6 @@ typedef struct
     Motor_Type_e motor_type;
     CAN_Init_Config_s can_init_config;
     Motor_Control_Type_e motor_contro_type; // 控制类型
-    SMC_Init_Config_t smc_init_config;      // SMC控制器初始化参数
 } Motor_Init_Config_s;
 
 #endif // !MOTOR_DEF_H

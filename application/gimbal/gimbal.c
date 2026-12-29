@@ -82,7 +82,7 @@ void GimbalInit(void)
             .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
             .control_range = {.P_max = 6.283f, .V_max = 30.0f, .T_max = 10.0f},
         },
-        .motor_type = DM_4310,
+        .motor_type = DM_MOTOR,
     };
     pitch_motor = DMMotorInit(&pitch_config);
 
@@ -114,9 +114,9 @@ void GimbalInit(void)
             .speed_feedback_source = OTHER_FEED,
             .outer_loop_type = ANGLE_LOOP,
             .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
-            .control_range = {.P_max = 6.283f, .V_max = 30.0f, .T_max = 10.0f},
+            .control_range = {.P_max = 3.14159f, .V_max = 30.0f, .T_max = 10.0f},
         },
-        .motor_type = DM_4310,
+        .motor_type = DM_MOTOR,
     };
     yaw_motor = DMMotorInit(&yaw_config);
     gimbal_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
