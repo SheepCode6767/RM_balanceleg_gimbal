@@ -288,7 +288,7 @@ static void RemoteControlSet()
 
     shoot_cmd_send.shoot_mode   = SHOOT_ON; // 发射机构常开
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-    shoot_cmd_send.shoot_rate   = 20; // 射频默认30Hz
+    shoot_cmd_send.shoot_rate   = 25; // 射频默认30Hz
 
     if (rc_data[TEMP].rc.dial > 400) {
         SuperCap_flag_from_user = SUPER_USER_OPEN;
@@ -344,11 +344,16 @@ static void RemoteControlSet()
             }
             break;
         case RC_SW_DOWN:
+            if(shoot_cmd_send.friction_mode == FRICTION_ON)
+            {
             if (rc_data[TEMP].rc.dial < -400) {
                 shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
             } else {
-                shoot_cmd_send.load_mode = LOAD_1_BULLET;
+                shoot_cmd_send.load_mode = LOAD_BURSTFIRE;//LOAD_1_BULLET;
             }
+            }
+            else
+                shoot_cmd_send.load_mode = LOAD_STOP;
             if (rc_mode[CHASSIS_FREE] == 0 && rc_mode[CHASSIS_FOLLOW] == 0) {
                 chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
             }
@@ -406,7 +411,7 @@ static void RemoteControlSet()
     if (chassis_upload_rx_ctx.upload_dst->standup_flag) {
         yaw_control = gimbal_fetch_data.gimbal_imu_data->Yaw - gimbal_fetch_data.yaw_motor_single_round_angle * DEGREE_2_RAD + YAW_ALIGN_ANGLE * DEGREE_2_RAD;
     }
-    HeatControl();
+    // HeatControl();
     YawControlProcess();
     gimbal_cmd_send.yaw   = yaw_control;
     gimbal_cmd_send.pitch = pitch_control;
