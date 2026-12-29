@@ -67,6 +67,8 @@
 // 发射参数
 #define ONE_BULLET_DELTA_ANGLE 45    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
 #define REDUCTION_RATIO_LOADER 36.0f // 拨盘电机的减速比,英雄需要修改为3508的19.0f
+#define LOADER_ANGLE_PER_BULLET 1620.0f // 单发电机轴角度 (°)
+#define SHOOT_ONE_BULLET_HEAT 10.0f
 #define NUM_PER_CIRCLE         8     // 拨盘一圈的装载量
 // 机器人底盘修改的参数,单位为mm(毫米)
 #define WHEEL_BASE             350   // 320.5   // 纵向轴距(前进后退方向)
@@ -293,7 +295,7 @@ typedef struct
 {
     int shooter_heat_control; // 热量控制
     float shooter_local_heat; //
-    int32_t shoot_count;      // 已发弹量
+    int32_t shoot_count;      // 累计正向拨弹目标数，不代表实际出弹量
 } Shoot_Upload_Data_s;
 
 typedef struct

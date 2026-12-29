@@ -1,21 +1,16 @@
 #ifndef SHOOT_H
 #define SHOOT_H
 
-#define MAX_HISTROY 10
-#define Fliter_windowSize 5.0f
-#define BLOCK_CURRENT 10000
-#define REVERSE_CURRENT 4000
-
 /**
  * @brief 发射初始化,会被RobotInit()调用
  * 
  */
-void ShootInit();
+void ShootInit(void);
 
 /**
  * @brief 发射任务
  * 
  */
-void ShootTask();
+void ShootTask(void);
 
 #endif // SHOOT_H
