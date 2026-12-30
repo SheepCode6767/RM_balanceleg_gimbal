@@ -1,289 +1,202 @@
 #include "DMmotor.h"
-#include "stdlib.h"
-#include "general_def.h"
-#include "daemon.h"
 #include "bsp_dwt.h"
+#include "bsp_log.h"
+#include <math.h>
+#include <string.h>
 
-uint8_t idm                                               = 0;
-static DMMotorInstance *dmmotor_instance[DM_MOTOR_MX_CNT] = {NULL};
-void DMMotorEnableMode(DMMotorInstance *motor);
-void DMMotorErrorDetection(DMMotorInstance *motor);
-void mit_ctrl(DMMotorInstance *motor);
-/**
-************************************************************************
-* @brief:      	uint_to_float: 无符号整数转换为浮点数函数
-* @param[in]:   x_int: 待转换的无符号整数
-* @param[in]:   x_min: 范围最小值
-* @param[in]:   x_max: 范围最大值
-* @param[in]:   bits:  无符号整数的位数
-* @retval:     	浮点数结果
-* @details:    	将给定的无符号整数 x_int 在指定范围 [x_min, x_max] 内进行线性映射，映射结果为一个浮点数
-************************************************************************
-**/
-/**
-************************************************************************
-* @brief:      	float_to_uint: 浮点数转换为无符号整数函数
-* @param[in]:   x_float:	待转换的浮点数
-* @param[in]:   x_min:		范围最小值
-* @param[in]:   x_max:		范围最大值
-* @param[in]:   bits: 		目标无符号整数的位数
-* @retval:     	无符号整数结果
-* @details:    	将给定的浮点数 x 在指定范围 [x_min, x_max] 内进行线性映射，映射结果为一个指定位数的无符号整数
-************************************************************************
-**/
-int float_to_uint(float x_float, float x_min, float x_max, int bits)
-{
-    /* Converts a float to an unsigned int, given range and number of bits */
-    float span   = x_max - x_min;
-    float offset = x_min;
-    return (int)((x_float - offset) * ((float)((1 << bits) - 1)) / span);
-}
-float uint_to_float(int x_int, float x_min, float x_max, int bits)
-{
-    /* converts unsigned int to float, given range and number of bits */
-    float span   = x_max - x_min;
-    float offset = x_min;
-    return ((float)x_int) * span / ((float)((1 << bits) - 1)) + offset;
-}
-/**
- * @brief 电机反馈报文解析
- *
- * @param _instance 发生中断的caninstance
- */
-static void DMMotorDecode(CANInstance *_instance)
-{
-    DMMotorInstance *motor  = (DMMotorInstance *)_instance->id; // 通过caninstance保存的father id获取对应的motorinstance
-    motor_fbpara_t *measure = &motor->measure;
-    uint8_t *rx_buff        = _instance->rx_buff;
+#define DM_OFFLINE_TIMEOUT_US 10000u
+#define DM_PROBE_INTERVAL_US  100000u
 
-    DaemonReload(motor->daemon); // 喂狗
+static DMMotorInstance motors[DM_MOTOR_MX_CNT];
+static uint8_t motor_count;
+
+static uint16_t Encode(float x, float low, float high, unsigned bits)
+{
+    const uint32_t max_code = (1u << bits) - 1u;
+    if (!isfinite(x)) x = 0.0f;
+    if (x <= low) return 0;
+    if (x >= high) return max_code;
+    return (uint16_t)((x - low) * max_code / (high - low));
+}
+
+static float Decode(uint16_t code, float range, unsigned bits)
+{
+    return code * (2.0f * range) / ((1u << bits) - 1u) - range;
+}
+
+static void DMMotorDecode(CANInstance *can)
+{
+    if (can->rx_len != 8) return;
+    DMMotorInstance *motor = can->id;
+    motor_fbpara_t *m = &motor->measure;
+    const Motor_Control_Range_s *range = &motor->motor_settings.control_range;
+    const uint8_t *data = can->rx_buff;
     motor->dt = DWT_GetDeltaT(&motor->feed_cnt);
+    m->id = data[0] & 0x0f;
+    m->state = data[0] >> 4;
+    m->p_int = (data[1] << 8) | data[2];
+    m->v_int = (data[3] << 4) | (data[4] >> 4);
+    m->t_int = ((data[4] & 0xf) << 8) | data[5];
+    m->last_pos = m->pos;
+    m->pos = Decode(m->p_int, range->P_max, 16);
+    m->vel = Decode(m->v_int, range->V_max, 12);
+    m->tor = Decode(m->t_int, range->T_max, 12);
+    m->Tmos = data[6];
+    m->Tcoil = data[7];
 
-    measure->id    = (rx_buff[0]) & 0x0F;
-    measure->state = (rx_buff[0]) >> 4;
-    measure->p_int = (rx_buff[1] << 8) | rx_buff[2];
-    measure->v_int = (rx_buff[3] << 4) | (rx_buff[4] >> 4);
-    measure->t_int = ((rx_buff[4] & 0xF) << 8) | rx_buff[5];
-    if (motor->motor_set.flag == 1) {
-        measure->pos = uint_to_float(measure->p_int, -motor->motor_set.PosMXSet, motor->motor_set.PosMXSet, 16); // (-12.5,12.5)
-        measure->vel = uint_to_float(measure->v_int, -motor->motor_set.VelMXSet, motor->motor_set.VelMXSet, 12); // (-45.0,45.0)
-        measure->tor = uint_to_float(measure->t_int, -motor->motor_set.TorMXSet, motor->motor_set.TorMXSet, 12); // (-18.0,18.0)
-    } else {
-        measure->pos = uint_to_float(measure->p_int, DMP_MIN, DMP_MAX, 16); // (-12.5,12.5)
-        measure->vel = uint_to_float(measure->v_int, DMV_MIN, DMV_MAX, 12); // (-45.0,45.0)
-        measure->tor = uint_to_float(measure->t_int, DMT_MIN, DMT_MAX, 12); // (-18.0,18.0)
-    }
-    measure->Tmos  = (float)(rx_buff[6]);
-    measure->Tcoil = (float)(rx_buff[7]);
-
-    DMMotorErrorDetection(motor);
+    // 反馈周期为 2*P_max，第一帧没有可比较的历史位置。
+    if (!motor->feedback_valid) m->last_pos = m->pos;
+    float delta = m->pos - m->last_pos;
+    if (delta > range->P_max) m->total_round--;
+    if (delta < -range->P_max) m->total_round++;
+    m->total_pos = m->pos + 2.0f * range->P_max * m->total_round;
+    motor->last_feedback_us = (uint32_t)DWT_GetTimeline_us();
+    motor->feedback_count++;
+    motor->feedback_valid = 1;
 }
 
-static void DMMotorLostCallback(void *motor_ptr)
+static void SendEnable(DMMotorInstance *motor)
 {
+    CANInstance *can = motor->motor_can_instance;
+    memset(can->tx_buff, 0xff, 7);
+    can->tx_buff[7] = 0xfc;
+    CANTransmit(can, 0.1f);
+}
 
-    DMMotorInstance *motor = (DMMotorInstance *)motor_ptr;
-    // __set_FAULTMASK(1);
-    // NVIC_SystemReset(); // 软件复位
-
-    LOGWARNING("[DMMotor] motor lost, id: %d", (motor->motor_can_instance->tx_id & (0x1f << 5)) >> 5);
+static void SendMIT(DMMotorInstance *motor)
+{
+    const Motor_Control_Range_s *r = &motor->motor_settings.control_range;
+    const motor_ctrl_t *ctrl = &motor->ctrl;
+    uint16_t p = Encode(ctrl->pos_set, -r->P_max, r->P_max, 16);
+    uint16_t v = Encode(ctrl->vel_set, -r->V_max, r->V_max, 12);
+    uint16_t kp = Encode(ctrl->kp_set, 0.0f, 500.0f, 12);
+    uint16_t kd = Encode(ctrl->kd_set, 0.0f, 5.0f, 12);
+    uint16_t t = Encode(ctrl->tor_set, -r->T_max, r->T_max, 12);
+    uint8_t *data = motor->motor_can_instance->tx_buff;
+    data[0] = p >> 8;
+    data[1] = p;
+    data[2] = v >> 4;
+    data[3] = ((v & 0xf) << 4) | (kp >> 8);
+    data[4] = kp;
+    data[5] = kd >> 4;
+    data[6] = ((kd & 0xf) << 4) | (t >> 8);
+    data[7] = t;
+    CANTransmit(motor->motor_can_instance, 0.1f);
 }
 
 DMMotorInstance *DMMotorInit(Motor_Init_Config_s *config)
 {
-    DMMotorInstance *motor = (DMMotorInstance *)malloc(sizeof(DMMotorInstance));
-    // motor = (DRMotorInstance *)malloc(sizeof(DRMotorInstance));
-    memset(motor, 0, sizeof(DMMotorInstance));
-    // motor basic setting 电机基本设置
-    motor->ctrl.kp_set    = 0;
-    motor->ctrl.kd_set    = 0; // config->controller_param_init_config.speed_PID.Kd;
-    motor->motor_settings = config->controller_setting_init_config;
-    PIDInit(&motor->motor_controller.speed_PID, &config->controller_param_init_config.current_PID);
-    PIDInit(&motor->motor_controller.speed_PID, &config->controller_param_init_config.speed_PID);
-    PIDInit(&motor->motor_controller.angle_PID, &config->controller_param_init_config.angle_PID);
-    motor->motor_controller.other_angle_feedback_ptr = config->controller_param_init_config.other_angle_feedback_ptr;
-    motor->motor_controller.other_speed_feedback_ptr = config->controller_param_init_config.other_speed_feedback_ptr;
-    motor->motor_controller.current_feedforward_ptr  = config->controller_param_init_config.current_feedforward_ptr;
-    motor->motor_controller.speed_feedforward_ptr    = config->controller_param_init_config.speed_feedforward_ptr;
-    motor->ctrl.mode                                 = config->motor_contro_type; // 控制模式
-    motor->motor_type                                = config->motor_type;
-    motor->motor_set                                 = config->motor_set;
-    config->can_init_config.id                       = motor;
-    config->can_init_config.can_module_callback      = DMMotorDecode;
+    if (!config || motor_count >= DM_MOTOR_MX_CNT) return NULL;
+    const Motor_Control_Setting_s *s = &config->controller_setting_init_config;
+    const Motor_Controller_Init_s *init = &config->controller_param_init_config;
+    const Motor_Control_Range_s *r = &s->control_range;
+    if (!(r->P_max > 0 && r->V_max > 0 && r->T_max > 0) ||
+        !isfinite(r->P_max) || !isfinite(r->V_max) || !isfinite(r->T_max) ||
+        (s->angle_feedback_source == OTHER_FEED && !init->other_angle_feedback_ptr) ||
+        (s->speed_feedback_source == OTHER_FEED && !init->other_speed_feedback_ptr) ||
+        ((s->feedforward_flag & SPEED_FEEDFORWARD) && !init->speed_feedforward_ptr) ||
+        ((s->feedforward_flag & CURRENT_FEEDFORWARD) && !init->current_feedforward_ptr)) return NULL;
 
-    motor->motor_can_instance = CANRegister(&config->can_init_config);
-
-    for (size_t i = 0; i < 100; i++) {
-
-        DMMotorEnableMode(motor); // 使能电机模式,发送使能指令
-        CANTransmit(motor->motor_can_instance, 0.2);
-    }
-
-    motor->ctrl.vel_set = 0.0;
-    motor->ctrl.tor_set = 0.0; //   默认关闭，避免出问题
-
-    dmmotor_instance[idm++] = motor;
-
-    Daemon_Init_Config_s daemon_config = {
-        .callback     = DMMotorLostCallback,
-        .owner_id     = motor,
-        .reload_count = 2000, // 20ms
-    };
-    motor->daemon    = DaemonRegister(&daemon_config);
+    DMMotorInstance *motor = &motors[motor_count];
+    motor->motor_type = config->motor_type;
+    motor->motor_settings = *s;
     motor->stop_flag = MOTOR_STOP;
+    Motor_Controller_s *c = &motor->motor_controller;
+    PIDInit(&c->angle_PID, &config->controller_param_init_config.angle_PID);
+    PIDInit(&c->speed_PID, &config->controller_param_init_config.speed_PID);
+    PIDInit(&c->current_PID, &config->controller_param_init_config.current_PID);
+    c->other_angle_feedback_ptr = init->other_angle_feedback_ptr;
+    c->other_speed_feedback_ptr = init->other_speed_feedback_ptr;
+    c->current_feedforward_ptr = init->current_feedforward_ptr;
+    c->speed_feedforward_ptr = init->speed_feedforward_ptr;
+    config->can_init_config.id = motor;
+    config->can_init_config.can_module_callback = DMMotorDecode;
+    motor->motor_can_instance = CANRegister(&config->can_init_config);
+    if (!motor->motor_can_instance) return NULL;
+    motor->last_probe_us = (uint32_t)DWT_GetTimeline_us();
+    SendEnable(motor);
+    motor_count++;
     return motor;
 }
-void pos_ctrl(DMMotorInstance *motor)
+
+static void ResetPID(PIDInstance *pid, float measure)
 {
-
-    uint8_t *pbuf, *vbuf;
-    uint8_t data[8];
-
-    pbuf = (uint8_t *)&motor->ctrl.pos_set;
-    vbuf = (uint8_t *)&motor->ctrl.vel_set;
-
-    data[0] = *pbuf;
-    data[1] = *(pbuf + 1);
-    data[2] = *(pbuf + 2);
-    data[3] = *(pbuf + 3);
-
-    data[4] = *vbuf;
-    data[5] = *(vbuf + 1);
-    data[6] = *(vbuf + 2);
-    data[7] = *(vbuf + 3);
-
-    memset(motor->motor_can_instance->tx_buff, 0, sizeof(motor->motor_can_instance->tx_buff));
-    memcpy(motor->motor_can_instance->tx_buff, &data, sizeof(data));
+    pid->Iout = pid->ITerm = pid->Last_ITerm = 0.0f;
+    pid->Last_Err = pid->Last_Output = pid->Last_Dout = 0.0f;
+    pid->Last_Measure = measure;
+    DWT_GetDeltaT(&pid->DWT_CNT);
 }
-void DMMotorSetRef(DMMotorInstance *motor, float ref)
+
+static void ResetOutput(DMMotorInstance *motor)
 {
-    motor->motor_controller.pid_ref = ref;
+    Motor_Controller_s *c = &motor->motor_controller;
+    motor->ctrl = (motor_ctrl_t){0};
+    ResetPID(&c->current_PID, 0.0f);
+    ResetPID(&c->angle_PID, motor->motor_settings.angle_feedback_source == OTHER_FEED ?
+             *c->other_angle_feedback_ptr : motor->measure.total_pos);
+    ResetPID(&c->speed_PID, motor->motor_settings.speed_feedback_source == OTHER_FEED ?
+             *c->other_speed_feedback_ptr : motor->measure.vel);
 }
-void DMMotorControl()
+
+static float CalculateTorque(DMMotorInstance *motor)
 {
-    float pid_ref, pid_measure;
-    DMMotorInstance *motor;
+    const Motor_Control_Setting_s *s = &motor->motor_settings;
+    Motor_Controller_s *c = &motor->motor_controller;
+    float ref = c->pid_ref;
+    if ((s->close_loop_type & ANGLE_LOOP) && s->outer_loop_type == ANGLE_LOOP) {
+        float angle = s->angle_feedback_source == OTHER_FEED ? *c->other_angle_feedback_ptr : motor->measure.total_pos;
+        ref = PIDCalculate(&c->angle_PID, angle, ref);
+        if (s->feedforward_flag & SPEED_FEEDFORWARD) ref += *c->speed_feedforward_ptr;
+    }
+    if (s->motor_reverse_flag == MOTOR_DIRECTION_REVERSE) ref = -ref;
+    if ((s->close_loop_type & SPEED_LOOP) && (s->outer_loop_type & (ANGLE_LOOP | SPEED_LOOP))) {
+        float speed = s->speed_feedback_source == OTHER_FEED ? *c->other_speed_feedback_ptr : motor->measure.vel;
+        ref = PIDCalculate(&c->speed_PID, speed, ref);
+        if (s->feedforward_flag & CURRENT_FEEDFORWARD) ref += *c->current_feedforward_ptr;
+    }
+    return s->feedback_reverse_flag == FEEDBACK_DIRECTION_REVERSE ? -ref : ref;
+}
 
-    for (size_t i = 0; i < idm; ++i) {
-        motor   = dmmotor_instance[i];
-        pid_ref = motor->motor_controller.pid_ref;
-        if ((motor->motor_settings.close_loop_type & ANGLE_LOOP) && motor->motor_settings.outer_loop_type == ANGLE_LOOP) {
-            if (motor->motor_settings.angle_feedback_source == OTHER_FEED)
-                pid_measure = *motor->motor_controller.other_angle_feedback_ptr;
-            else
-                pid_measure = motor->measure.pos;
-            // 更新pid_ref进入下一个环
-            pid_ref = PIDCalculate(&motor->motor_controller.angle_PID, pid_measure, pid_ref);
+void DMMotorControl(void)
+{
+    for (uint8_t i = 0; i < motor_count; i++) {
+        DMMotorInstance *motor = &motors[i];
+        CANInstance *can = motor->motor_can_instance;
+        uint32_t count = motor->feedback_count;
+        uint32_t last = motor->last_feedback_us;
+        uint32_t now = (uint32_t)DWT_GetTimeline_us();
+        // 32 位微秒时间戳回绕时，只有新反馈才能解除离线状态。
+        uint8_t offline = !motor->feedback_valid || (now - last > DM_OFFLINE_TIMEOUT_US) ||
+                          (motor->offline_log_flag && motor->offline_feedback_count == count);
+        if (offline != motor->offline_log_flag) {
+            if (offline) motor->offline_feedback_count = count;
+            motor->offline_log_flag = offline;
+            LOGWARNING("[DMMotor] %s CAN%d id=%d", offline ? "offline" : "recovered",
+                       can->can_handle == &hcan1 ? 1 : 2, can->tx_id);
         }
-
-        if (motor->motor_settings.motor_reverse_flag == MOTOR_DIRECTION_REVERSE)
-            pid_ref *= -1;
-
-        // 计算速度环,(外层闭环为速度或位置)且(启用速度环)时会计算速度环
-        if ((motor->motor_settings.close_loop_type & SPEED_LOOP) && (motor->motor_settings.outer_loop_type & (ANGLE_LOOP | SPEED_LOOP))) {
-            if (motor->motor_settings.feedforward_flag & SPEED_FEEDFORWARD)
-                pid_ref += *motor->motor_controller.speed_feedforward_ptr;
-
-            if (motor->motor_settings.speed_feedback_source == OTHER_FEED)
-                pid_measure = *motor->motor_controller.other_speed_feedback_ptr;
-            else
-                pid_measure = motor->measure.vel;
-            // 更新pid_ref进入下一个环
-            pid_ref = PIDCalculate(&motor->motor_controller.speed_PID, pid_measure, pid_ref);
-        }
-        motor->ctrl.tor_set = pid_ref+motor->ctrl.tor_feedforward_set; // 最后进入力矩环的输入是pid_ref+前馈
-        if (motor->stop_flag == MOTOR_STOP) {
-            motor->ctrl.vel_set = 0.0;
-            motor->ctrl.tor_set = 0.0;
-        }
-
-        if (motor->measure.state) {
-            switch (motor->ctrl.mode) // 控制模式
-            {
-                case 0:
-                    mit_ctrl(motor);
-                    break;
-                case 1:
-                    pos_ctrl(motor);
-                default:
-                    break;
+        if (offline) {
+            ResetOutput(motor);
+            if (now - motor->last_probe_us >= DM_PROBE_INTERVAL_US) {
+                motor->last_probe_us = now;
+                motor->probe_send_count++;
+                SendEnable(motor);
             }
-        } else {
-            DMMotorEnableMode(motor); // 使能电机模式,发送使能指令
+            continue;
         }
-        CANTransmit(motor->motor_can_instance, 0.1);
+        if (motor->stop_flag == MOTOR_STOP || motor->measure.state != 1)
+            ResetOutput(motor);
+        else
+            motor->ctrl.tor_set = CalculateTorque(motor);
+
+        if (motor->measure.state == 0) SendEnable(motor);
+        else SendMIT(motor);
     }
 }
-
-void DMMotorEnableMode(DMMotorInstance *motor) //
-{
-    uint8_t data[8];
-
-    data[0] = 0xFF;
-    data[1] = 0xFF;
-    data[2] = 0xFF;
-    data[3] = 0xFF;
-    data[4] = 0xFF;
-    data[5] = 0xFF;
-    data[6] = 0xFF;
-    data[7] = 0xFC;
-    memset(motor->motor_can_instance->tx_buff, 0, sizeof(motor->motor_can_instance->tx_buff));
-    memcpy(motor->motor_can_instance->tx_buff, &data, sizeof(data));
-}
-
-void mit_ctrl(DMMotorInstance *motor) //
-{
-    uint8_t data[8];
-    uint16_t pos_tmp, vel_tmp, kp_tmp, kd_tmp, tor_tmp;
-
-    if (motor->motor_set.flag) {
-        pos_tmp = float_to_uint(motor->ctrl.pos_set, -motor->motor_set.PosMXSet, motor->motor_set.PosMXSet, 16);
-        vel_tmp = float_to_uint(motor->ctrl.vel_set, -motor->motor_set.VelMXSet, motor->motor_set.VelMXSet, 12);
-        kp_tmp  = float_to_uint(motor->ctrl.kp_set, 0.0f, motor->motor_set.KpMXSet, 12);
-        kd_tmp  = float_to_uint(motor->ctrl.kd_set, 0.0f, motor->motor_set.KdMXSet, 12);
-        tor_tmp = float_to_uint(motor->ctrl.tor_set, -motor->motor_set.TorMXSet, motor->motor_set.TorMXSet, 12);
-    } else {
-        pos_tmp = float_to_uint(motor->ctrl.pos_set, DMP_MIN, DMP_MAX, 16);
-        vel_tmp = float_to_uint(motor->ctrl.vel_set, DMV_MIN, DMV_MAX, 12);
-        kp_tmp  = float_to_uint(motor->ctrl.kp_set, DMKP_MIN, DMKP_MAX, 12);
-        kd_tmp  = float_to_uint(motor->ctrl.kd_set, DMKD_MIN, DMKD_MAX, 12);
-        tor_tmp = float_to_uint(motor->ctrl.tor_set, DMT_MIN, DMT_MAX, 12);
-    }
-    data[0] = (pos_tmp >> 8);
-    data[1] = pos_tmp;
-    data[2] = (vel_tmp >> 4);
-    data[3] = ((vel_tmp & 0xF) << 4) | (kp_tmp >> 8);
-    data[4] = kp_tmp;
-    data[5] = (kd_tmp >> 4);
-    data[6] = ((kd_tmp & 0xF) << 4) | (tor_tmp >> 8);
-    data[7] = tor_tmp;
-
-    memset(motor->motor_can_instance->tx_buff, 0, sizeof(motor->motor_can_instance->tx_buff));
-    memcpy(motor->motor_can_instance->tx_buff, &data, sizeof(data));
-}
-
-uint8_t DMMotorIsOnline(DMMotorInstance *motor)
-{
-
-    return DaemonIsOnline(motor->daemon);
-}
-
-// 异常检测
-void DMMotorErrorDetection(DMMotorInstance *motor)
-{
-}
-
-// DM电机软重启
-//  void DMMotorReset(DMMotorInstance* motor){
-//     DMMotorEnableMode(motor); // 使能电机模式,发送使能指令
-//      CANTransmit_once(motor->motor_can_instance->can_handle,
-//                           (motor->motor_can_instance->tx_id) + 0x0000,
-//                           motor->motor_can_instance->tx_buff, 2);
-//  }
 
 void DMMotorStop(DMMotorInstance *motor)
 {
     motor->stop_flag = MOTOR_STOP;
+    ResetOutput(motor);
 }
 
 void DMMotorEnable1(DMMotorInstance *motor)
@@ -291,12 +204,7 @@ void DMMotorEnable1(DMMotorInstance *motor)
     motor->stop_flag = MOTOR_ENABLED;
 }
 
-void DMMotorSetTorque(DMMotorInstance *motor, float torque)
+void DMMotorSetRef(DMMotorInstance *motor, float ref)
 {
-    motor->ctrl.tor_feedforward_set = torque;
-}
-void DMMotorSetPos(DMMotorInstance *motor, float pos, float vel)
-{
-    motor->ctrl.pos_set = pos;
-    motor->ctrl.vel_set = vel;
+    motor->motor_controller.pid_ref = ref;
 }

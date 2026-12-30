@@ -6,38 +6,31 @@
 #include "bsp_dwt.h"
 #include "general_def.h"
 #include "tool.h"
-#include "referee_UI.h"
+#include <string.h>
 
 /* 对于双发射机构的机器人,将下面的数据封装成结构体即可,生成两份shoot应用实例 */
-static DJIMotorInstance *friction_l, *friction_r; //
-static DJIMotorInstance *loader;                  // 拨盘电机
+static DJIMotorInstance *friction_l, *friction_r, *loader; // 拨盘电机
+static ramp_t fric_on_ramp;
+static ramp_t fric_off_ramp;
+
 static Publisher_t *shoot_pub;
 static Subscriber_t *shoot_sub;
 static Shoot_Ctrl_Cmd_s shoot_cmd_recv;         // 来自cmd的发射控制信息
-static Shoot_Upload_Data_s shoot_feedback_data; // 发送给cmd的发射控制信息
-
-#define LOADER_FIRE_SPEED_REF               (10.0f * 360.0f * REDUCTION_RATIO_LOADER / 8.0f)
-#define LOADER_REVERSE_SPEED_REF            (-20000.0f)
-#define SINGLE_BULLET_DEAD_TIME_MS          1.0f
-#define SINGLE_BULLET_FEED_ANGLE_DEG        (360.0f * REDUCTION_RATIO_LOADER / 8.0f)
-#define SINGLE_BULLET_TIMEOUT_MS            600.0f
-#define SINGLE_BULLET_REFIRE_CHECK_DELAY_MS 0.0f
-#define BLOCK_CURRENT_THRESHOLD             7000.0f
-#define BLOCK_CONFIRM_COUNT                 12.0f
-#define REVERSE_CURRENT_THRESHOLD           (-2000.0f)
-#define REVERSE_TIME_MAX                    200.0f
-#define FRICTION_SPEED_REF_28MPS            42500.0f
-#define TARGET_BULLET_SPEED_MPS             22.7f
-#define FRICTION_SPEED_REF                  (FRICTION_SPEED_REF_28MPS * TARGET_BULLET_SPEED_MPS / 28.0f)
-#define BULLET_DROP_DERIV_THRESHOLD         (-180.0f)
-#define BULLET_RECOVER_DERIV_THRESHOLD      35.0f
+static Shoot_Upload_Data_s shoot_feedback_data; // 来自cmd的发射控制信息
 
 // dwt定时,计算冷却用
 static float hibernate_time = 0, dead_time = 0;
 
-float d_watch;
+
+uint8_t infraredSensor = 0,lastInfraredSensor = 0;
 void ShootInit()
 {
+    #if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    GPIO_InitStruct.Pin = GPIO_PIN_11;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
     // 左摩擦轮
     Motor_Init_Config_s friction_config = {
         .can_init_config = {
@@ -50,7 +43,7 @@ void ShootInit()
                 .Kd            = 0,
                 .Improve       = PID_Integral_Limit,
                 .IntegralLimit = 10000,
-                .MaxOut        = 9000,
+                .MaxOut        = 20000,
             },
         },
         .controller_setting_init_config = {
@@ -62,50 +55,70 @@ void ShootInit()
             .motor_reverse_flag = MOTOR_DIRECTION_REVERSE,
         },
         .motor_type = M3508};
-    friction_config.can_init_config.tx_id                             = 3; // 左摩擦轮,改txid和方向就行
-    friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
+    friction_config.can_init_config.tx_id                               = 3; // 左摩擦轮,改txid和方向就行
+    friction_config.controller_setting_init_config.motor_reverse_flag   = MOTOR_DIRECTION_REVERSE;
 
-    friction_l = DJIMotorInit(&friction_config);
+    friction_l                                                          = DJIMotorInit(&friction_config);
 
-    friction_config.can_init_config.tx_id                             = 4; // 右摩擦轮,改txid和方向就行
-    friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
-    friction_r                                                        = DJIMotorInit(&friction_config);
+    friction_config.can_init_config.tx_id                               = 4; // 右摩擦轮,改txid和方向就行
+    friction_config.controller_setting_init_config.motor_reverse_flag   = MOTOR_DIRECTION_NORMAL;
+    friction_r                                                          = DJIMotorInit(&friction_config);
 
     // 拨盘电机
     Motor_Init_Config_s loader_config =
-        {
-            .can_init_config = {
-                .can_handle = &hcan2,
-                .tx_id      = 3,
+    {
+        .can_init_config = {
+            .can_handle = &hcan2,
+            .tx_id      = 3,
+        },
+        .controller_param_init_config = {
+            .angle_PID = {
+                // 如果启用位置环来控制发弹,需要较大的I值保证输出力矩的线性度否则出现接近拨出的力矩大幅下降
+                .Kp     = 120,//50, // 11
+                .Ki     = 0,
+                .Kd     = 3,
+                .Improve       = PID_Integral_Limit,
+                .IntegralLimit = 5000,
+                .MaxOut = 150000, // 200,
             },
-            .controller_param_init_config = {
-                .speed_PID = {
-                    .Kp            = 4, // 10
-                    .Ki            = 0, // 1
-                    .Kd            = 0,
-                    .Improve       = PID_Integral_Limit,
-                    .IntegralLimit = 5000,
-                    .MaxOut        = 8000,
-                },
+            .speed_PID = {
+                .Kp            = 1, // 10
+                .Ki            = 0, // 1
+                .Kd            = 0,
+                .Improve       = PID_Integral_Limit,
+                .IntegralLimit = 3000,
+                .MaxOut        = 10000,
             },
-            .controller_setting_init_config = {
-                .angle_feedback_source = MOTOR_FEED,
-                .speed_feedback_source = MOTOR_FEED,
-                .outer_loop_type       = SPEED_LOOP, // 初始化成SPEED_LOOP,让拨盘停在原地,防止拨盘上电时乱转
-                .close_loop_type       = SPEED_LOOP,
-                .motor_reverse_flag    = MOTOR_DIRECTION_NORMAL, // 注意方向设置为拨盘的拨出的击发方向
-            },
-            .motor_type = M2006 // 英雄使用m3508
-        };
+        },
+        .controller_setting_init_config = {
+            .angle_feedback_source = MOTOR_FEED,
+            .speed_feedback_source = MOTOR_FEED,
+            .outer_loop_type    = ANGLE_LOOP, // 初始化成SPEED_LOOP,让拨盘停在原地,防止拨盘上电时乱转
+            .close_loop_type    = SPEED_LOOP | ANGLE_LOOP,
+            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL, // 注意方向设置为拨盘的拨出的击发方向
+        },
+        .motor_type = M2006 // 英雄使用m3508
+    };
     loader = DJIMotorInit(&loader_config);
 
     shoot_cmd_recv.shoot_mode = SHOOT_ON; // 初始化后摩擦轮进入准备模式,也可将右拨杆拨至上一次来手动开启
 
+    ramp_init(&fric_on_ramp, 300);
+
+    // if (friction_l != NULL) {
+    //     DJIMotorStop(friction_l);
+    // }
+    // if (friction_r != NULL) {
+    //     DJIMotorStop(friction_r);
+    // }
+    // if (loader != NULL) {
+    //     DJIMotorStop(loader);
+    // }
+
+    lastInfraredSensor = HAL_GPIO_ReadPin(GPIOE,GPIO_PIN_11);
+    #endif
     shoot_pub = PubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
     shoot_sub = SubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
-
-    DJIMotorStop(friction_l);
-    DJIMotorStop(friction_r);
 }
 
 float Block_Time;        // 堵转时间
@@ -126,11 +139,11 @@ static void Load_Reverse()
     current_record[4] = loader->measure.real_current; // 第五个为最近的拨弹盘電流
     current_record[5] = (current_record[0] + current_record[1] + current_record[2] + current_record[3] + current_record[4]) / 5.0;
 
-    if (current_record[5] > BLOCK_CURRENT_THRESHOLD) {
+    if (current_record[5] > 7000) {//9900
         Block_Time++;
-    } else if (Block_Time > 0) {
-        Block_Time--;
     }
+    else
+        Block_Time = 0;
 
     // 反转
     if (Reverse_Time >= 1) {
@@ -138,217 +151,103 @@ static void Load_Reverse()
         Reverse_Time++;
 
         // 反转时间
-        if (Reverse_Time >= REVERSE_TIME_MAX) {
+        if (Reverse_Time >= 300) {
             Reverse_Time = 0;
             Block_Time   = 0;
         }
     }
 
     // 电流较大恢复正转
-    if (loader->measure.real_current < REVERSE_CURRENT_THRESHOLD) {
+    if (loader->measure.real_current < -4000) {
         Reverse_Time = 0;
         Block_Time   = 0;
     }
 
     else {
         // 堵转时间5*发射任务周期（5ms）= 25ms
-        if (Block_Time > BLOCK_CONFIRM_COUNT) {
+        if (Block_Time > 200) {
             Reverse_Time = 1;
         }
     }
 }
-static int one_bullet;
-static uint8_t single_bullet_empty_latched;
 
-float shoot_fire_interval_ms;   // 相邻两次确认出弹的间隔
-float single_bullet_elapsed_ms; // 当前单发从起转到结束/判空的耗时
-static float last_fire_time_ms;
-static float one_bullet_start_time_ms;
-static float one_bullet_start_angle;
-static float single_bullet_refire_check_time_ms;
-static uint8_t single_bullet_waiting_refire_check;
-
-int heat_control    = 25; // 热量控制
+int heat_control    = 25; // 保留本车 CMD 使用的热量余量
 float local_heat    = 0;  // 本地热量
-int One_bullet_heat = 10; // 打一发消耗热量
-int32_t shoot_count;      // 已发弹量
-// 热量控制算法
-static void Shoot_Fric_data_process(void)
-{
-    /*----------------------------------变量常量------------------------------------------*/
-    static bool bullet_waiting_confirm = false; // 等待比较器确认
-    float data;                                 // 获取摩擦轮平均转速
-    float friction_l_speed = friction_l->measure.speed_aps;
-    float friction_r_speed = friction_r->measure.speed_aps;
-    static uint16_t data_histroy[MAX_HISTROY]; // 做循环队列
-    static uint8_t head = 0, rear = 0;         // 队列下标
-    float moving_average[2];                   // 移动平均滤波
-    uint8_t data_num;                          // 循环队列元素个数
-    float derivative;                          // 微分
-    /*-----------------------------------逻辑控制-----------------------------------------*/
-    if (shoot_cmd_recv.friction_mode != FRICTION_ON ||
-        (!one_bullet && shoot_cmd_recv.load_mode != LOAD_1_BULLET && shoot_cmd_recv.load_mode != LOAD_BURSTFIRE) ||
-        loader->motor_controller.pid_ref <= 0.0f) {
-        bullet_waiting_confirm = false;
-        return;
-    }
+int One_bullet_heat = SHOOT_ONE_BULLET_HEAT; // 打一发消耗热量
+int32_t shoot_count;      // 累计正向分度目标数，红外校准时不清零
 
-    if (friction_l_speed < 0.0f) {
-        friction_l_speed = -friction_l_speed;
-    }
-    if (friction_r_speed < 0.0f) {
-        friction_r_speed = -friction_r_speed;
-    }
-    data = (friction_l_speed + friction_r_speed) * 0.5f;
-    /*入队*/
-    data_histroy[head] = data;
-    head++;
-    head %= MAX_HISTROY;
-    /*判断队列数据量*/
-    data_num = (head - rear + MAX_HISTROY) % MAX_HISTROY;
-    if (data_num >= Fliter_windowSize + 1) // 队列数据量满足要求
-    {
-        moving_average[0] = 0;
-        moving_average[1] = 0;
-        /*同时计算两个滤波*/
-        for (uint8_t i = rear, j = rear + 1, index = rear; index < rear + Fliter_windowSize; i++, j++, index++) {
-            i %= MAX_HISTROY;
-            j %= MAX_HISTROY;
-            moving_average[0] += data_histroy[i];
-            moving_average[1] += data_histroy[j];
-        }
-        moving_average[0] /= Fliter_windowSize;
-        moving_average[1] /= Fliter_windowSize;
-        /*滤波求导*/
-        derivative = moving_average[1] - moving_average[0];
-        d_watch    = derivative;
-        /*导数比较*/
-        if (derivative < BULLET_DROP_DERIV_THRESHOLD) {
-            bullet_waiting_confirm = true;
-        } else if (derivative > BULLET_RECOVER_DERIV_THRESHOLD) {
-            if (bullet_waiting_confirm == true) {
-                shoot_fire_interval_ms = DWT_GetTimeline_ms() - last_fire_time_ms;
-                last_fire_time_ms      = DWT_GetTimeline_ms();
-                local_heat += One_bullet_heat; // 确认打出
-                shoot_count++;
-                bullet_waiting_confirm = false;
-            }
-        }
-        rear++;
-        rear %= MAX_HISTROY;
-    }
-}
-
-static ramp_t fric_on_ramp;
-static ramp_t fric_off_ramp;
+static int one_bullet;
+// static ramp_t fric_on_ramp;
+// static ramp_t fric_off_ramp;
 float fric_speed = 0; // 摩擦轮转速参考值
+uint32_t shoot_heat_count[2];
+static float target_fric_speed = 37000;
+loader_mode_e last_load_mode = LOAD_STOP;
+loader_state_e loader_state = LOAD_UNINIT;
+float loader_initial_offset = 0;
+float loader_pitch_offset = 0;
+float loader_offset = 0;
+int32_t load_count = 0;
+float cool_down_time = 0;
+float load_time_ms = 0;
 
-static void ClearOneBulletState(void)
+static void BulletSpeedStabilizer()
 {
-    one_bullet               = 0;
-    single_bullet_elapsed_ms = 0.0f;
-}
+    static float last_bullet_speed = 0.0f;
+    static float current_target_fric_speed = 37000.0f;
 
-static void ResetSingleBulletEmptyLatch(void)
-{
-    single_bullet_empty_latched = 0;
-}
+    float bullet_speed = shoot_cmd_recv.bullet_speed;
 
-static void ClearSingleBulletRefireDelay(void)
-{
-    single_bullet_waiting_refire_check = 0;
-    single_bullet_refire_check_time_ms = 0.0f;
-}
 
-static float GetSingleBulletAngleDelta(float start_angle)
-{
-    float angle_delta = loader->measure.total_angle - start_angle;
+    target_fric_speed = current_target_fric_speed;
 
-    if (angle_delta < 0.0f) {
-        angle_delta = -angle_delta;
-    }
-
-    return angle_delta;
-}
-
-static void StartSingleBulletRefireDelay(void)
-{
-    single_bullet_waiting_refire_check = 1;
-    single_bullet_refire_check_time_ms = DWT_GetTimeline_ms() + SINGLE_BULLET_REFIRE_CHECK_DELAY_MS;
-}
-
-static uint8_t SingleBulletRefireDelayReady(void)
-{
-    return !single_bullet_waiting_refire_check ||
-           DWT_GetTimeline_ms() >= single_bullet_refire_check_time_ms;
-}
-
-static void StartOneBullet(void)
-{
-    hibernate_time              = DWT_GetTimeline_ms();
-    dead_time                   = SINGLE_BULLET_DEAD_TIME_MS;
-    one_bullet                  = 1;
-    one_bullet_start_time_ms    = hibernate_time;
-    one_bullet_start_angle      = loader->measure.total_angle;
-    single_bullet_elapsed_ms    = 0.0f;
-    single_bullet_empty_latched = 0;
-
-    ClearSingleBulletRefireDelay();
-}
-
-static void UpdateOneBulletState(void)
-{
-    float one_bullet_angle_delta;
-
-    if (!one_bullet)
+    if (bullet_speed <= 10.0f || bullet_speed == last_bullet_speed) {
         return;
-
-    single_bullet_elapsed_ms = DWT_GetTimeline_ms() - one_bullet_start_time_ms;
-    one_bullet_angle_delta   = GetSingleBulletAngleDelta(one_bullet_start_angle);
-
-    if (one_bullet_angle_delta >= SINGLE_BULLET_FEED_ANGLE_DEG) {
-        ClearOneBulletState();
-        StartSingleBulletRefireDelay();
-    } else if (single_bullet_elapsed_ms >= SINGLE_BULLET_TIMEOUT_MS) {
-        ClearOneBulletState();
-        single_bullet_empty_latched = 1;
-    }
-}
-
-static uint8_t InSingleBulletDeadTime(void)
-{
-    return hibernate_time + dead_time > DWT_GetTimeline_ms();
-}
-
-static void UpdateFrictionRef(float *shoot_speed)
-{
-    if (shoot_cmd_recv.friction_mode == FRICTION_ON) {
-        // 根据收到的弹速设置设定摩擦轮电机参考值,需实测后填入
-        fric_speed = (*shoot_speed + (FRICTION_SPEED_REF - *shoot_speed) * ramp_calc(&fric_on_ramp));
-        ramp_init(&fric_off_ramp, 300);
-    } else if (shoot_cmd_recv.friction_mode == FRICTION_OFF) {
-        fric_speed = (*shoot_speed + (0 - *shoot_speed) * ramp_calc(&fric_off_ramp));
-        ramp_init(&fric_on_ramp, 300);
     }
 
-    DJIMotorSetRef(friction_l, fric_speed);
-    DJIMotorSetRef(friction_r, fric_speed);
-    *shoot_speed = fric_speed;
-}
+    last_bullet_speed = bullet_speed;
 
-static void PushShootFeedback(void)
-{
-    memcpy(&shoot_feedback_data.shooter_local_heat, &local_heat, sizeof(float));
-    memcpy(&shoot_feedback_data.shooter_heat_control, &heat_control, sizeof(int));
-    memcpy(&shoot_feedback_data.shoot_count, &shoot_count, sizeof(int32_t));
+    if (bullet_speed > 24.0f) {
+        current_target_fric_speed -= 10.0f;
+    } else if (bullet_speed < 20.0f) {
+        current_target_fric_speed += 10.0f;
+    }
 
-    PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);
+    if (current_target_fric_speed > 39000.0f) {
+        current_target_fric_speed = 39000.0f;
+    } else if (current_target_fric_speed < 35000.0f) {
+        current_target_fric_speed = 35000.0f;
+    }
+
+    target_fric_speed = current_target_fric_speed;
 }
 
 /* 机器人发射机构控制核心任务 */
 void ShootTask()
 {
+    // if (friction_l == NULL || friction_r == NULL || loader == NULL) {
+    //     return;
+    // }
+
     static float shoot_speed;
+#if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
+    infraredSensor = HAL_GPIO_ReadPin(GPIOE,GPIO_PIN_11);
+
+    if(loader_state == LOAD_UNINIT && loader->measure.ecd != 0) //确认已连接到拨盘
+    {
+        loader_initial_offset = loader->measure.total_angle;
+        load_count = 0;
+        loader_state = LOAD_REINIT;
+    }
+    if(loader_state == LOAD_REINIT && infraredSensor && !lastInfraredSensor)
+    {
+        loader_initial_offset = loader->measure.total_angle;
+        load_count = 0;
+        loader_state = LOAD_INFRARED_INIT;
+    }
+    lastInfraredSensor = infraredSensor;
+    loader_pitch_offset = 0;//pitch motor related
+
     // 从cmd获取控制数据
     SubGetMessage(shoot_sub, &shoot_cmd_recv);
 
@@ -357,78 +256,92 @@ void ShootTask()
         DJIMotorStop(friction_l);
         DJIMotorStop(friction_r);
         DJIMotorStop(loader);
-        ClearOneBulletState();
-        ResetSingleBulletEmptyLatch();
-        ClearSingleBulletRefireDelay();
     } else // 恢复运行
     {
         DJIMotorEnable(friction_l);
         DJIMotorEnable(friction_r);
         DJIMotorEnable(loader);
     }
-
+    cool_down_time = 1000 / shoot_cmd_recv.shoot_rate;
     // 如果上一次触发单发或3发指令的时间加上不应期仍然大于当前时间(尚未休眠完毕),直接返回即可
     // 单发模式主要提供给能量机关激活使用(以及英雄的射击大部分处于单发)
-    // 若不在休眠状态,根据robotCMD传来的控制模式进行拨盘电机参考值设定和模式切换
-    if (!InSingleBulletDeadTime()) {
-        Load_Reverse();
-    }
-    UpdateOneBulletState();
-    // 摩擦轮未开启时禁止拨盘动作,避免未加速直接送弹
-    if (shoot_cmd_recv.friction_mode != FRICTION_ON) {
-        ClearOneBulletState();
-        ResetSingleBulletEmptyLatch();
-        ClearSingleBulletRefireDelay();
-        DJIMotorSetRef(loader, 0);
-    } else if (!InSingleBulletDeadTime()) {
-        // 若不在休眠状态,根据robotCMD传来的控制模式进行拨盘电机参考值设定和模式切换
-        switch (shoot_cmd_recv.load_mode) {
-            // 停止拨盘
-            case LOAD_STOP:
-                if (one_bullet) {
-                    // 已经开始的一发先打完，打完后下一轮检测到LOAD_STOP再停
-                    DJIMotorSetRef(loader, LOADER_FIRE_SPEED_REF);
-                } else {
-                    DJIMotorSetRef(loader, 0); // 同时设定参考值为0,这样停止的速度最快
-                    ResetSingleBulletEmptyLatch();
-                    ClearSingleBulletRefireDelay();
-                }
-                break;
-            // 激活能量机关
-            case LOAD_1_BULLET:
-                if (!one_bullet && !single_bullet_empty_latched && SingleBulletRefireDelayReady()) {
-                    // 每次确认上一发完成后，再根据当前LOAD_1_BULLET命令启动下一发
-                    StartOneBullet();
-                }
+    if (hibernate_time + dead_time > DWT_GetTimeline_ms())
+        return;
 
-                DJIMotorSetRef(loader, (single_bullet_empty_latched || !SingleBulletRefireDelayReady()) ? 0 : LOADER_FIRE_SPEED_REF);
-                break;
-            // 连发模式
-            case LOAD_BURSTFIRE:
-                ClearOneBulletState();
-                ResetSingleBulletEmptyLatch();
-                ClearSingleBulletRefireDelay();
-                DJIMotorSetRef(loader, shoot_cmd_recv.shoot_rate * 360 * REDUCTION_RATIO_LOADER / 8);
-                // x颗/秒换算成速度: 已知一圈的载弹量,由此计算出1s需要转的角度,注意换算角速度(DJIMotor的速度单位是angle per second)
-                break;
-            case LOAD_REVERSE:
-                ClearOneBulletState();
-                ResetSingleBulletEmptyLatch();
-                ClearSingleBulletRefireDelay();
-                DJIMotorSetRef(loader, LOADER_REVERSE_SPEED_REF);
-                // x颗/秒换算成速度: 已知一圈的载弹量,由此计算出1s需要转的角度,注意换算角速度(DJIMotor的速度单位是angle per second)
-                break;
-            default:
-                while (1); // 未知模式,停止运行,检查指针越界,内存溢出等问题
-        }
+    Load_Reverse();
+
+    // 若不在休眠状态,根据robotCMD传来的控制模式进行拨盘电机参考值设定和模式切换
+    switch (shoot_cmd_recv.load_mode) {
+        // 停止拨盘
+        case LOAD_STOP:
+            // DJIMotorSetRef(loader, 0); // 同时设定参考值为0,这样停止的速度最快
+            DJIMotorSetRef(loader, load_count * LOADER_ANGLE_PER_BULLET + loader_initial_offset + loader_offset + loader_pitch_offset);
+            shoot_heat_count[0] = shoot_count;
+            shoot_heat_count[1] = shoot_heat_count[0];
+            one_bullet          = 0;
+            break;
+        // 激活能量机关
+        case LOAD_1_BULLET:
+            hibernate_time      = DWT_GetTimeline_ms(); // 记录触发指令的时间
+            dead_time           = 150;
+            shoot_heat_count[1] = shoot_count;
+            if(last_load_mode == LOAD_STOP)
+            {
+                if(((load_count-1) * LOADER_ANGLE_PER_BULLET + loader_initial_offset + loader_offset + loader_pitch_offset
+                - loader->measure.total_angle)<0)
+                {
+                    load_count++;
+                    shoot_count++;
+                    local_heat += One_bullet_heat;
+                }
+            }
+            DJIMotorSetRef(loader, load_count * LOADER_ANGLE_PER_BULLET + loader_initial_offset + loader_offset + loader_pitch_offset);
+            break;
+        // 连发模式
+        case LOAD_BURSTFIRE:
+            if((DWT_GetTimeline_ms() - load_time_ms) > cool_down_time)
+            {
+                if(((load_count-1) * LOADER_ANGLE_PER_BULLET + loader_initial_offset + loader_offset + loader_pitch_offset
+                - loader->measure.total_angle)<0)
+                {
+                    load_count++;
+                    shoot_count++;
+                    local_heat += One_bullet_heat;
+                }
+                load_time_ms = DWT_GetTimeline_ms();
+            }
+            DJIMotorSetRef(loader, load_count * LOADER_ANGLE_PER_BULLET + loader_initial_offset + loader_offset + loader_pitch_offset);
+            break;
+        case LOAD_REVERSE:
+            DJIMotorSetRef(loader,loader->measure.total_angle - LOADER_ANGLE_PER_BULLET );
+            break;
+        default:
+            while (1); // 未知模式,停止运行,检查指针越界,内存溢出等问题
     }
+    last_load_mode = shoot_cmd_recv.load_mode;
     // 确定是否开启摩擦轮,后续可能修改为键鼠模式下始终开启摩擦轮(上场时建议一直开启)
-    UpdateFrictionRef(&shoot_speed);
+    BulletSpeedStabilizer();
+    if (shoot_cmd_recv.friction_mode == FRICTION_ON) {
+        // 根据收到的弹速设置设定摩擦轮电机参考值,需实测后填入
+        fric_speed = (shoot_speed + (target_fric_speed - shoot_speed) * ramp_calc(&fric_on_ramp));
+        ramp_init(&fric_off_ramp, 300);
+    } else if (shoot_cmd_recv.friction_mode == FRICTION_OFF) {
+        fric_speed = (shoot_speed + (0 - shoot_speed) * ramp_calc(&fric_off_ramp));
+        // ramp_init(&fric_on_ramp, 300);
+    }
+
+    DJIMotorSetRef(friction_l, fric_speed);
+    DJIMotorSetRef(friction_r, fric_speed);
+    shoot_speed = fric_speed;
 
     // 反馈数据
-    PushShootFeedback();
+    memcpy(&shoot_feedback_data.shooter_local_heat, &local_heat, sizeof(float));
+    memcpy(&shoot_feedback_data.shooter_heat_control, &heat_control, sizeof(int));
+    memcpy(&shoot_feedback_data.shoot_count, &shoot_count, sizeof(int32_t));
+#endif
+    PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);
 }
-
+volatile static uint32_t cool_cnt = 0;
 /**
  * @brief  Period elapsed callback in non blocking mode
  * @note   This function is called  when TIM14 interrupt took place, inside
@@ -447,7 +360,9 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     }
     /* USER CODE BEGIN Callback 1 */
     if (htim->Instance == TIM6) {
+#if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
         /*-------------------------------------------热量控制部分---------------------------------------------*/
+        cool_cnt++;
         local_heat -= (shoot_cmd_recv.shooter_heat_cooling_rate / 1000.0f); // 1000Hz冷却
         if (local_heat < 0) {
             local_heat = 0;
@@ -456,7 +371,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
         {
             local_heat = shoot_cmd_recv.shooter_referee_heat;
         }
-        Shoot_Fric_data_process();
+#endif
     }
     /* USER CODE END Callback 1 */
 }
