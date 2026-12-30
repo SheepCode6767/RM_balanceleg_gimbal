@@ -67,7 +67,7 @@ void GimbalInit(void)
                 .Ki = 9.91f,
                 .IntegralLimit = 1.5f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .MaxOut = 10.0f,
+                .MaxOut = 5.0f,
             },
             .other_angle_feedback_ptr = &gimbal_IMU_data->Roll,
             .other_speed_feedback_ptr = &gimbal_IMU_data->Gyro[1],
@@ -90,21 +90,21 @@ void GimbalInit(void)
         .can_init_config = {.can_handle = &hcan2, .tx_id = 0x5, .rx_id = 0x15},
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 12.27f,
-                .Ki = 2.282f,
+                .Kp = 20.0f,
+                .Ki = 0.0f,
                 .IntegralLimit = 10.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .MaxOut = 10.0f,
+                .MaxOut = 20.0f,
             },
             .speed_PID = {
-                .Kp = 0.75221124f,
-                .Ki = 0.81353057f,
-                .Kd = 0.00001875f,
-                .Derivative_LPF_RC = 0.1f,
-                .Output_LPF_RC = 0.001f,
-                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement | PID_OutputFilter,
-                .IntegralLimit = 1.875f,
-                .MaxOut = 1.875f,
+                .Kp = 2.0f,
+                .Ki = 0.0f,
+                .Kd = 0.01f,
+                // .Derivative_LPF_RC = 0.1f,
+                // .Output_LPF_RC = 0.001f,
+                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,// | PID_OutputFilter,
+                .IntegralLimit = 1.0f,
+                .MaxOut = 5.0f,
             },
             .other_angle_feedback_ptr = &gimbal_IMU_data->Yaw,
             .other_speed_feedback_ptr = &gimbal_IMU_data->Gyro[2],
@@ -139,16 +139,16 @@ static void GimbalSetTargets(uint8_t vision)
     if (!vision && yaw_motor->motor_settings.outer_loop_type == OPEN_LOOP) GimbalRestoreYawPID();
     yaw_motor->motor_settings.outer_loop_type = vision ? OPEN_LOOP : ANGLE_LOOP;
     DMMotorSetRef(yaw_motor, yaw_ref);
-    // DMMotorEnable1(yaw_motor);
-    DMMotorStop(yaw_motor);
+    DMMotorEnable1(yaw_motor);
+    // DMMotorStop(yaw_motor);
     // 机械下限回推优先于视觉前馈，退出保护后恢复正常闭环。
     uint8_t recovering = pitch_motor->measure.pos < -0.2f;
     pitch_motor->motor_controller.speed_PID.MaxOut = recovering ? 0.0f : 10.0f;
     pitch_torque_ff = recovering ? 2.0f : torque;
     pitch_speed_ff = vision && !recovering ? cmd->for_pitchgryo : 0.0f;
     DMMotorSetRef(pitch_motor, cmd->pitch);
-    // DMMotorEnable1(pitch_motor);
-    DMMotorStop(pitch_motor);
+    DMMotorEnable1(pitch_motor);
+    // DMMotorStop(pitch_motor);
     taskEXIT_CRITICAL();
 }
 
